@@ -150,3 +150,61 @@ describe("the custom layout", () => {
     }
   });
 });
+
+describe("the layout container", () => {
+  // Counts how often the container builds its panels, with the real building
+  // swapped out: it needs WebGL, and only the count matters here.
+  function counted() {
+    const built: string[] = [];
+    const saved = new Map<string, any>();
+    for (const name of ["xy", "custom"]) {
+      const entry = layouts.LAYOUTS.get(name)!;
+      saved.set(name, entry.factory);
+      entry.factory = (container: any) => {
+        built.push(JSON.stringify(container.specification.toJSON()));
+        return { dispose() {} } as any;
+      };
+    }
+    const restore = () => {
+      for (const [name, factory] of saved) {
+        layouts.LAYOUTS.get(name)!.factory = factory;
+      }
+    };
+    return { built, restore };
+  }
+
+  const viewer: any = {
+    navigationState: parent,
+    display: { updateStarted: { add: () => () => {} } },
+  };
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const B = {
+    type: "custom",
+    panels: { split: "column", children: [{ view: "3d" }, { view: "xz" }] },
+  };
+
+  it("builds the panels again when one custom layout replaces another", async () => {
+    const { built, restore } = counted();
+    try {
+      const c = new layouts.DataPanelLayoutContainer(viewer, "xy");
+      await settle();
+      c.restoreState(CUSTOM);
+      await settle();
+      c.restoreState(B);
+      await settle();
+      // The type stays "custom" from A to B: only the tree tells them apart.
+      expect(built).toEqual([
+        JSON.stringify("xy"),
+        JSON.stringify(CUSTOM),
+        JSON.stringify(B),
+      ]);
+      // The same tree again builds nothing.
+      c.restoreState(JSON.parse(JSON.stringify(B)));
+      await settle();
+      expect(built).toHaveLength(3);
+      c.dispose();
+    } finally {
+      restore();
+    }
+  });
+});
