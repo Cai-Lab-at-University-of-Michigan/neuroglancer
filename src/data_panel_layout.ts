@@ -18,6 +18,14 @@ import "#src/data_panel_layout.css";
 
 import { debounce } from "lodash-es";
 import type { ChunkManager } from "#src/chunk_manager/frontend.js";
+import type { PanelNode, SliceAxes } from "#src/custom/panel_tree.js";
+import {
+  FALLBACK_TREE,
+  firstSliceView,
+  flexOf,
+  sliceViewsOf,
+  TrackablePanelTree,
+} from "#src/custom/panel_tree.js";
 import type { DisplayContext } from "#src/display_context.js";
 import type {
   LayerManager,
@@ -786,6 +794,88 @@ export class ThreePanelLayout extends RefCounted {
   }
 }
 
+// A layout described by a tree of windows (src/custom/panel_tree.ts): any
+// arrangement of one to four of the views, each at most once. It is one layer
+// group viewer like the named layouts, so the layer panel stays single. As in
+// the 4-panel layout, the first slice window carries the scale bar and the
+// display dimensions widget, and the 3D window draws the sections of the slice
+// windows that are present.
+export class PanelTreeLayout extends RefCounted {
+  constructor(
+    public container: DataPanelLayoutContainer,
+    public rootElement: HTMLElement,
+    public viewer: ViewerUIState,
+    crossSections: Borrowed<CrossSectionSpecificationMap>,
+    tree: PanelNode,
+  ) {
+    super();
+    const { display } = viewer;
+    const mainAxes = firstSliceView(tree);
+    const sliceViews = new Map<SliceAxes, SliceView>(
+      sliceViewsOf(tree).map((axes) => [
+        axes,
+        makeNamedSliceView(viewer, axes),
+      ]),
+    );
+    const sliceViewerState = {
+      ...getCommonSliceViewerState(viewer),
+      showScaleBar: viewer.showScaleBar,
+    };
+    const sliceViewerStateWithoutScaleBar = {
+      ...getCommonSliceViewerState(viewer),
+      showScaleBar: new TrackableBoolean(false, false),
+    };
+    const perspectiveViewerState = {
+      ...getCommonPerspectiveViewerState(container),
+      showSliceViews:
+        sliceViews.size > 0
+          ? viewer.showPerspectiveSliceViews
+          : new TrackableBoolean(false, false),
+    };
+
+    const slicePanel = (axes: SliceAxes) => (element: HTMLElement) => {
+      const isMain = axes === mainAxes;
+      const panel = this.registerDisposer(
+        new SliceViewPanel(
+          display,
+          element,
+          sliceViews.get(axes)!,
+          isMain ? sliceViewerState : sliceViewerStateWithoutScaleBar,
+        ),
+      );
+      if (isMain) addDisplayDimensionsWidget(this, panel);
+    };
+    const perspectivePanel = (element: HTMLElement) => {
+      const panel = this.registerDisposer(
+        new PerspectivePanel(display, element, perspectiveViewerState),
+      );
+      for (const sliceView of sliceViews.values()) {
+        panel.sliceViews.set(sliceView.addRef(), false);
+      }
+      if (sliceViews.size > 0) addShowSliceViewsCheckbox(this, panel);
+      addUnconditionalSliceViews(viewer, panel, crossSections);
+      addDisplayDimensionsWidget(this, panel);
+    };
+    const build = (node: PanelNode): L.Handler => {
+      if ("view" in node) {
+        return node.view === "3d" ? perspectivePanel : slicePanel(node.view);
+      }
+      return L.box(
+        node.split,
+        node.children.map((child, i) =>
+          L.withFlex(flexOf(node, i), build(child)),
+        ),
+      );
+    };
+    L.box("row", [L.withFlex(1, build(tree))])(rootElement);
+  }
+
+  disposed() {
+    removeChildren(this.rootElement);
+    super.disposed();
+  }
+}
+
 export const LAYOUTS = new Map<
   string,
   {
@@ -816,6 +906,21 @@ export const LAYOUTS = new Map<
     {
       factory: (container, element, viewer, crossSections) =>
         new SinglePerspectiveLayout(container, element, viewer, crossSections),
+    },
+  ],
+  [
+    "custom",
+    {
+      factory: (container, element, viewer, crossSections) =>
+        new PanelTreeLayout(
+          container,
+          element,
+          viewer,
+          crossSections,
+          // Only reachable without a tree through a stray name change; the
+          // specification never restores "custom" without one.
+          container.specification.panels.value ?? FALLBACK_TREE,
+        ),
     },
   ],
 ]);
@@ -981,6 +1086,8 @@ export class DataPanelLayoutSpecification
   type: TrackableValue<string>;
   crossSections: CrossSectionSpecificationMap;
   orthographicProjection = new TrackableBoolean(false);
+  // The windows of the "custom" layout; undefined for every other layout.
+  panels = new TrackablePanelTree();
 
   constructor(
     parentNavigationState: Owned<NavigationState>,
@@ -989,6 +1096,7 @@ export class DataPanelLayoutSpecification
     super();
     this.type = new TrackableValue<string>(defaultLayout, validateLayoutName);
     this.type.changed.add(this.changed.dispatch);
+    this.panels.changed.add(this.changed.dispatch);
     this.crossSections = this.registerDisposer(
       new CrossSectionSpecificationMap(parentNavigationState.addRef()),
     );
@@ -1000,6 +1108,7 @@ export class DataPanelLayoutSpecification
   reset() {
     this.crossSections.clear();
     this.orthographicProjection.reset();
+    this.panels.reset();
     this.type.reset();
   }
 
@@ -1007,9 +1116,11 @@ export class DataPanelLayoutSpecification
     this.crossSections.clear();
     this.orthographicProjection.reset();
     if (typeof obj === "string") {
+      this.panels.reset();
       this.type.restoreState(obj);
     } else {
       verifyObject(obj);
+      verifyObjectProperty(obj, "panels", (x) => this.panels.restoreState(x));
       verifyObjectProperty(obj, "type", (x) => this.type.restoreState(x));
       verifyObjectProperty(obj, "orthographicProjection", (x) =>
         this.orthographicProjection.restoreState(x),
@@ -1020,18 +1131,31 @@ export class DataPanelLayoutSpecification
         (x) => x !== undefined && this.crossSections.restoreState(x),
       );
     }
+    // Never "custom" without a tree to draw, and no tree kept for a layout
+    // that has none.
+    if (this.type.value === "custom") {
+      if (this.panels.value === undefined) this.type.reset();
+    } else {
+      this.panels.reset();
+    }
   }
 
   toJSON() {
-    const { type, crossSections, orthographicProjection } = this;
+    const { type, crossSections, orthographicProjection, panels } = this;
     const orthographicProjectionJson = orthographicProjection.toJSON();
-    if (crossSections.size === 0 && orthographicProjectionJson === undefined) {
+    const custom = type.value === "custom" && panels.value !== undefined;
+    if (
+      !custom &&
+      crossSections.size === 0 &&
+      orthographicProjectionJson === undefined
+    ) {
       return type.value;
     }
     return {
       type: type.value,
       crossSections: crossSections.toJSON(),
       orthographicProjection: orthographicProjectionJson,
+      panels: custom ? panels.toJSON() : undefined,
     };
   }
 }
@@ -1065,6 +1189,8 @@ export class DataPanelLayoutContainer extends RefCounted {
       debounce(() => this.updateLayout(), 0),
     );
     this.specification.type.changed.add(scheduleUpdateLayout);
+    // A different tree under the same name is a different layout.
+    this.specification.panels.changed.add(scheduleUpdateLayout);
 
     registerActionListener(this.element, "toggle-orthographic-projection", () =>
       this.specification.orthographicProjection.toggle(),
