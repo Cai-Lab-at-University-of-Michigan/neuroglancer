@@ -22,6 +22,18 @@ import {
   softInvalidateRequest,
   startSoftInvalidate,
 } from "#src/custom/layer_reload.js";
+import { lockBadge, LockBadgeElement } from "#src/custom/lock_badge.js";
+import type { LockRegion } from "#src/custom/lock_region.js";
+import {
+  depthAxis,
+  displayAxes,
+  measureSeen,
+  NOTHING_SEEN,
+  outsideLock,
+  parseLockRegion,
+  parseReadScale,
+  sliceWindows,
+} from "#src/custom/lock_region.js";
 import { initMinimap, getMinimap } from "#src/custom/minimap.js";
 import {
   DATA_PANEL_SELECTOR,
@@ -91,6 +103,12 @@ interface LockedBBox {
 let lockedBBox: LockedBBox | null = null;
 let lockedPosition: Float32Array | null = null;
 let lockedZoomFactor: number | null = null;
+// The locked region in scene voxels, when the page sends it with the lock.
+let lockRegion: LockRegion | null = null;
+let lockReadScale: number | null = null;
+// The page wants prompts outside lockRegion dropped. Only while it asks: Split
+// places its points with the same prompt mode and needs no lock.
+let insideLockOnly = false;
 
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -147,7 +165,11 @@ function drawLockedRegionIndicator(
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.restore();
 
-  if (!bbox) return;
+  // With a region the badge element says what is locked (see lock_badge.ts).
+  // The frame is only for a page that sends none: it surrounds the windows and
+  // not the locked region. The clearing above is needed either way, since the
+  // lock before this one may have drawn a frame.
+  if (!bbox || lockRegion) return;
 
   // Get container rect for coordinate calculation
   const container = viewer?.display?.container as HTMLElement;
@@ -607,6 +629,45 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
     return ppp ? drawingTool.brushPhysicalSize.value / ppp : drawingTool.brushPixelSize.value;
   };
 
+  // -- Locked region --------------------------------------------------------
+
+  const badgeElement = new LockBadgeElement();
+
+  const updateLockBadge = () => {
+    const first = lockRegion ? sliceWindows(viewer)[0] : undefined;
+    const axis = first && depthAxis(first.orientation, displayAxes(viewer));
+    if (!lockRegion || !first || !axis) {
+      badgeElement.update(null, null);
+      return;
+    }
+    const dim = viewer.coordinateSpace.value.names.indexOf(axis);
+    const position = viewer.navigationState.position.value[dim];
+    badgeElement.update(
+      first.element,
+      lockBadge(lockRegion, lockReadScale, axis, position),
+    );
+  };
+  // A lock starts no redraw, so its message updates the badge itself.
+  viewer.display.updateFinished.add(updateLockBadge);
+
+  // Takes a finished prompt: draws it and tells the page, unless the page
+  // wants only prompts that touch the locked region and this one does not.
+  const placePrompt = (prompt: Prompt) => {
+    const outside =
+      insideLockOnly && lockRegion ? outsideLock(prompt, lockRegion) : null;
+    if (!outside) {
+      promptData.push(prompt);
+      drawPrompts(viewer);
+    }
+    finishCapture();
+    window.parent.postMessage(
+      outside
+        ? { type: "prompt_outside_lock", ...outside }
+        : { type: "prompt_complete", prompts: promptData },
+      "*",
+    );
+  };
+
   // -- Canvas rendering (rAF) -----------------------------------------------
 
   const drawStep = () => {
@@ -736,10 +797,7 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
         // happened to clear the whole overlay, which is the same defect the
         // boxes and scribbles had. drawPrompts retries instead of drawing
         // something wrong in the meantime.
-        promptData.push(prompt);
-        drawPrompts(viewer);
-        finishCapture();
-        window.parent.postMessage({ type: "prompt_complete", prompts: promptData }, "*");
+        placePrompt(prompt);
       }
       return;
     } else if (promptMode === "bbox") {
@@ -804,12 +862,10 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
           // back except the indicator that lives on it.
           if (lockedBBox) drawLockedRegionIndicator(ctx, canvas, viewer, lockedBBox);
         }
-        promptData.push(currentPrompt);
-        drawPrompts(viewer);
+        const prompt = currentPrompt;
         currentPrompt = null;
-        finishCapture();
+        placePrompt(prompt);
         safeRedraw(viewer);
-        window.parent.postMessage({ type: "prompt_complete", prompts: promptData }, "*");
       }
     };
 
@@ -963,10 +1019,12 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
     if (type === "drawing_mode_change") {
       drawingTool.activeMode.value = mode;
       drawingTool.promptMode.value = null;
+      insideLockOnly = false;
       drawingTool.applyMode();
       return;
     }
     if (type === "prompt_mode_change") {
+      insideLockOnly = event.data.insideLockOnly === true;
       drawingTool.promptMode.value = mode;
       drawingTool.promptPolarity.value = polarity;
       drawingTool.activeMode.value = null;
@@ -1189,6 +1247,8 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
     if (type === "view_locked") {
       // Store locked bbox and show visual indicator
       lockedBBox = event.data.bbox ?? null;
+      lockRegion = parseLockRegion(event.data.region);
+      lockReadScale = parseReadScale(event.data.readScale);
       // Store position and zoom for reset functionality
       const navState = viewer?.navigationState;
       if (navState?.position?.value) {
@@ -1198,6 +1258,7 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
         lockedZoomFactor = navState.zoomFactor.value;
       }
       drawLockedRegionIndicator(ctx, canvas, viewer, lockedBBox);
+      updateLockBadge();
       return;
     }
     if (type === "view_unlocked") {
@@ -1205,6 +1266,10 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
       lockedBBox = null;
       lockedPosition = null;
       lockedZoomFactor = null;
+      lockRegion = null;
+      lockReadScale = null;
+      insideLockOnly = false;
+      updateLockBadge();
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       safeRedraw(viewer);
       return;
@@ -1294,7 +1359,12 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
       }
 
       // Calculate visible bbox in mip 0 coordinates
+      //
+      // ⚠️ It is the first slice window read as if it were XY, with all of Z.
+      // A panel that does not know `seen` depends on exactly that, so it stays
+      // as it is, also where it is wrong. `seen` is what the windows show.
       let bbox = null;
+      let measured = NOTHING_SEEN;
       if (bounds && pos && physicalPerPixel && voxelSizes && hasValidIndices) {
         const panels = Array.from(viewer.display.panels);
         const panel = panels.find((p: any) => p?.sliceView) as any;
@@ -1324,10 +1394,24 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
               bbox: null,
               voxelSizes: voxelSizes ?? null,
               scaleFactors: [1, 1, 1],
+              ...measured,
               error: "Image bounds not available",
             }, "*");
             return;
           }
+
+          measured = measureSeen({
+            windows: sliceWindows(viewer),
+            axes: displayAxes(viewer),
+            position: { x: pos[idx_x], y: pos[idx_y], z: pos[idx_z] },
+            micronsPerPixel: physicalPerPixel,
+            voxelMicrons: {
+              x: voxelSizes[0],
+              y: voxelSizes[1],
+              z: voxelSizes[2],
+            },
+            upper: { x: upperX, y: upperY, z: upperZ },
+          });
 
           // Get position in XYZ order
           const posX = pos[idx_x];
@@ -1371,6 +1455,7 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
         bbox,
         voxelSizes: voxelSizes ?? null,
         scaleFactors,
+        ...measured,
       }, "*");
       return;
     }
