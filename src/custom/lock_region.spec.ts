@@ -20,14 +20,19 @@ import type { Axis } from "#src/custom/lock_region.js";
 import {
   depthAxis,
   measureSeen,
+  onWindowPlane,
   outsideLock,
   parseLockRegion,
   parseReadScale,
+  planeNormal,
   sliceWindows,
   voxelAt,
+  windowPlane,
 } from "#src/custom/lock_region.js";
 import type { Prompt, StrokePoint } from "#src/custom/prompt_annotations.js";
-import { quat } from "#src/util/geom.js";
+import type { ProjectionParameters } from "#src/projection_parameters.js";
+import { updateProjectionParametersFromInverseViewAndProjection } from "#src/projection_parameters.js";
+import { mat4, quat, vec3 } from "#src/util/geom.js";
 
 // The orientations the layouts give their panels (data_panel_layout.ts).
 const XY = quat.create();
@@ -35,6 +40,8 @@ const XZ = quat.rotateX(quat.create(), quat.create(), Math.PI / 2);
 const YZ = quat.rotateY(quat.create(), quat.create(), Math.PI / 2);
 const turned = (degrees: number) =>
   quat.rotateZ(quat.create(), quat.create(), (degrees * Math.PI) / 180);
+const tilted = (degrees: number) =>
+  quat.rotateX(quat.create(), quat.create(), (degrees * Math.PI) / 180);
 
 const XYZ: Axis[] = ["x", "y", "z"];
 
@@ -201,9 +208,129 @@ describe("depthAxis", () => {
     expect(depthAxis(XY, XYZ)).toBe("z");
     expect(depthAxis(XZ, XYZ)).toBe("y");
     expect(depthAxis(YZ, XYZ)).toBe("x");
-    const tilted = quat.rotateX(quat.create(), quat.create(), Math.PI / 6);
-    expect(depthAxis(tilted, XYZ)).toBe("z");
+    expect(depthAxis(tilted(30), XYZ)).toBe("z");
     expect(depthAxis(XY, ["x", "y", null])).toBeNull();
+  });
+});
+
+describe("windowPlane", () => {
+  const h = Math.SQRT1_2;
+  const cases: [string, quat, (Axis | null)[], number[], number[]][] = [
+    ["XY", XY, XYZ, [1, 0, 0], [0, 1, 0]],
+    ["XZ", XZ, XYZ, [1, 0, 0], [0, 0, 1]],
+    ["YZ", YZ, XYZ, [0, 0, -1], [0, 1, 0]],
+    ["XY turned by 45 degrees", turned(45), XYZ, [h, h, 0], [-h, h, 0]],
+    ["XY tilted by 45 degrees", tilted(45), XYZ, [1, 0, 0], [0, h, h]],
+    // The first window then shows z to the right and y down.
+    ["XY of a z, y, x space", XY, ["z", "y", "x"], [0, 0, 1], [0, 1, 0]],
+    ["XZ of a z, y, x space", XZ, ["z", "y", "x"], [0, 0, 1], [1, 0, 0]],
+  ];
+  it.each(cases)("%s", (_name, orientation, axes, right, down) => {
+    const plane = windowPlane(orientation, axes)!;
+    for (let i = 0; i < 3; ++i) {
+      expect(plane.right[i]).toBeCloseTo(right[i], 6);
+      expect(plane.down[i]).toBeCloseTo(down[i], 6);
+    }
+  });
+
+  it("is null when a display axis is none of x, y and z", () => {
+    expect(windowPlane(XY, ["x", "y", null])).toBeNull();
+    // Also when it is the one the window looks along.
+    expect(windowPlane(XZ, ["x", null, "z"])).toBeNull();
+  });
+});
+
+describe("onWindowPlane", () => {
+  const point = ([x, y, z]: ArrayLike<number> & Iterable<number>) => ({
+    x,
+    y,
+    z,
+  });
+  // Pointer positions all over a window of 1920 x 1080 px, worked out as the
+  // viewer does it: float32 matrices inverted twice (sliceview/frontend.ts,
+  // completePickRequest in sliceview/panel.ts).
+  function positionsIn(
+    orientation: quat,
+    at: Float32Array,
+    voxelMicrons: number[],
+    zoom: number,
+  ) {
+    const p = {
+      invViewMatrix: mat4.fromQuat(mat4.create(), orientation),
+      viewMatrix: mat4.create(),
+      viewProjectionMat: mat4.create(),
+      invViewProjectionMat: mat4.create(),
+      projectionMat: mat4.create(),
+    };
+    const finest = Math.min(...voxelMicrons);
+    for (let i = 0; i < 3; ++i) {
+      const scale = (zoom * finest) / voxelMicrons[i];
+      for (const column of [0, 4, 8]) p.invViewMatrix[column + i] *= scale;
+      p.invViewMatrix[12 + i] = at[i];
+    }
+    mat4.ortho(p.projectionMat, -960, 960, 540, -540, -100, 100);
+    updateProjectionParametersFromInverseViewAndProjection(
+      p as unknown as ProjectionParameters,
+    );
+    const positions: StrokePoint[] = [];
+    for (let x = -1; x <= 1; x += 0.125) {
+      for (let y = -1; y <= 1; y += 0.125) {
+        const position = vec3.fromValues(x, y, 0);
+        vec3.transformMat4(position, position, p.invViewProjectionMat);
+        positions.push(point(position));
+      }
+    }
+    return positions;
+  }
+
+  describe.each([
+    [1, 1, 1],
+    [0.26, 0.26, 3],
+  ])("voxels of %f x %f x %f um", (...voxel: number[]) => {
+    const um = voxel as [number, number, number];
+    it.each([500, 40_000, 130_000])(
+      "keeps every position of its own window, and no other's, at %i",
+      (c) => {
+        const at = Float32Array.of(c, c * 0.8, c * 0.5 + 0.3);
+        const windows = [XY, XZ, YZ, turned(30), tilted(10), tilted(45)];
+        for (const own of windows) {
+          const normal = planeNormal(windowPlane(own, XYZ)!);
+          const kept = (p: StrokePoint) =>
+            onWindowPlane(p, point(at), normal, um);
+          for (const zoom of [0.05, 1, 20]) {
+            const positions = positionsIn(own, at, um, zoom);
+            expect(positions.filter(kept)).toHaveLength(positions.length);
+          }
+          // The two windows cut each other in a line, whose points are in both.
+          const [other, axis, middle] = (
+            own === XZ
+              ? [XY, "y", at[1]]
+              : [XZ, own === YZ ? "x" : "z", at[own === YZ ? 0 : 2]]
+          ) as [quat, Axis, number];
+          const theirs = positionsIn(other, at, um, 20).filter(
+            (p) => Math.abs(p[axis] - middle) > 40,
+          );
+          expect(theirs.length).toBeGreaterThan(100);
+          expect(theirs.filter(kept)).toEqual([]);
+        }
+      },
+    );
+  });
+
+  it("takes a tenth of a voxel along the depth as the same place", () => {
+    const at = { x: 500, y: 500, z: 120.5 };
+    const normal = planeNormal(windowPlane(XY, XYZ)!);
+    const um: [number, number, number] = [0.26, 0.26, 3];
+    const kept = (z: number) =>
+      onWindowPlane({ x: 900, y: 10, z }, at, normal, um);
+    expect([120.41, 120.5, 120.59].map(kept)).toEqual([true, true, true]);
+    expect([119.5, 120.39, 120.61, 121.5].map(kept)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+    expect(kept(NaN)).toBe(false);
   });
 });
 

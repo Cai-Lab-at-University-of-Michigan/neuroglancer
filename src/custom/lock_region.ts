@@ -15,8 +15,8 @@
  */
 
 /**
- * The region a lock covers: what the slice windows show, axis by axis, and
- * which voxels are inside it once it is locked.
+ * What the slice windows show: the plane of each, and axis by axis the region a
+ * lock covers, with which voxels are inside it once it is locked.
  *
  * Its own module because drawing_tool_handler.ts reaches WebGL on import.
  */
@@ -31,6 +31,8 @@ export const AXES: readonly Axis[] = ["x", "y", "z"];
 
 export interface SliceWindow extends SlicePanelFrame {
   element: HTMLElement;
+  /** The position the window is centered on; `value` follows the wheel. */
+  position: { readonly value: Float32Array };
 }
 
 /**
@@ -46,8 +48,14 @@ export function sliceWindows(viewer: any): SliceWindow[] {
     if (!panel?.sliceView || !panel.element) continue;
     const { offsetWidth: width, offsetHeight: height } = panel.element;
     if (!(width > 0 && height > 0)) continue;
-    const { orientation } = panel.navigationState.pose.orientation;
-    windows.push({ element: panel.element, orientation, width, height });
+    const { pose, position } = panel.navigationState;
+    windows.push({
+      element: panel.element,
+      orientation: pose.orientation.orientation,
+      position,
+      width,
+      height,
+    });
   }
   return windows;
 }
@@ -85,6 +93,78 @@ export function depthAxis(
   axes: readonly (Axis | null)[],
 ): Axis | null {
   return axes[closestDisplayAxis(orientation, 2).index];
+}
+
+/** The x, the y and the z part, in this order. */
+export type Vector = [number, number, number];
+
+/**
+ * One value per display axis, put in the order x, y, z; null when one of the
+ * three is not a display axis.
+ */
+export function inXyzOrder(
+  values: ArrayLike<number>,
+  axes: readonly (Axis | null)[],
+): Vector | null {
+  const indices = AXES.map((axis) => axes.indexOf(axis));
+  return indices.includes(-1)
+    ? null
+    : (indices.map((i) => values[i]) as Vector);
+}
+
+/** The slice a window shows: unit vectors, in micrometres and not in voxels. */
+export interface WindowPlane {
+  /** Where the window's screen x points. */
+  right: Vector;
+  /** Where its screen y points. */
+  down: Vector;
+}
+
+/** Null when the window shows another axis than x, y and z. */
+export function windowPlane(
+  orientation: quat,
+  axes: readonly (Axis | null)[],
+): WindowPlane | null {
+  const columns = mat3.fromQuat(mat3.create(), orientation);
+  const right = inXyzOrder(columns.subarray(0, 3), axes);
+  const down = inXyzOrder(columns.subarray(3, 6), axes);
+  return right && down && { right, down };
+}
+
+/** The direction a window with this plane looks along. */
+export function planeNormal({ right: a, down: b }: WindowPlane): Vector {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+/**
+ * How far off its window's plane a position may be, in voxels along the depth.
+ * Positions are float32, so in a turned window they are never quite on it.
+ */
+const PLANE_TOLERANCE = 0.1;
+
+/**
+ * Whether a position is on the slice that a window centered on
+ * `windowPosition` and looking along `normal` shows. `voxelSize` is in
+ * micrometres, as `normal` is.
+ */
+export function onWindowPlane(
+  point: StrokePoint,
+  windowPosition: StrokePoint,
+  normal: Vector,
+  voxelSize: Vector,
+): boolean {
+  let distance = 0;
+  let reach = 0;
+  for (const [i, axis] of AXES.entries()) {
+    const perVoxel = normal[i] * voxelSize[i];
+    distance += (point[axis] - windowPosition[axis]) * perVoxel;
+    reach = Math.max(reach, Math.abs(perVoxel));
+  }
+  return Math.abs(distance) <= PLANE_TOLERANCE * reach;
 }
 
 /** Below this a window's screen axis does not count as along an image axis. */
