@@ -71,7 +71,11 @@ export function pointFromMouseState(
   mouseState: any,
   coordinateSpace: any,
 ): StrokePoint {
-  const p = mouseState?.unsnappedPosition;
+  return pointFromPosition(mouseState?.unsnappedPosition, coordinateSpace);
+}
+
+/** A position as the viewer stores it, axis by axis, as x, y and z. */
+export function pointFromPosition(p: any, coordinateSpace: any): StrokePoint {
   if (!p || p.length < 3) return { x: NaN, y: NaN, z: NaN };
 
   // Map position to x, y, z based on coordinate space dimension names

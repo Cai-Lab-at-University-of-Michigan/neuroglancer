@@ -23,16 +23,20 @@ import {
   startSoftInvalidate,
 } from "#src/custom/layer_reload.js";
 import { lockBadge, LockBadgeElement } from "#src/custom/lock_badge.js";
-import type { LockRegion } from "#src/custom/lock_region.js";
+import type { LockRegion, WindowPlane } from "#src/custom/lock_region.js";
 import {
   depthAxis,
   displayAxes,
+  inXyzOrder,
   measureSeen,
   NOTHING_SEEN,
+  onWindowPlane,
   outsideLock,
   parseLockRegion,
   parseReadScale,
+  planeNormal,
   sliceWindows,
+  windowPlane,
 } from "#src/custom/lock_region.js";
 import { initMinimap, getMinimap } from "#src/custom/minimap.js";
 import {
@@ -56,6 +60,7 @@ import {
   isValidPoint,
   mouseInDataBounds,
   pointFromMouseState,
+  pointFromPosition,
   PromptLayerMirror,
   promptAnnotations,
   promptFromPanel,
@@ -75,6 +80,7 @@ interface BaseStroke {
 interface BrushStroke extends BaseStroke {
   mode: "brush";
   points: StrokePoint[];
+  plane: WindowPlane;
 }
 
 type Stroke = BrushStroke;
@@ -743,6 +749,26 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
     // Only allow drawing/prompting on the rendered data panels (the image area)
     if (!isOnDataPanel(e)) return;
 
+    // The brush and the eraser draw on the slice of the pressed window.
+    const isStroke = mode === "brush" || mode === "eraser";
+    const strokeWindow = isStroke
+      ? sliceWindows(viewer).find(({ element }) => element === e.target)
+      : undefined;
+    const axes = displayAxes(viewer);
+    const plane = strokeWindow && windowPlane(strokeWindow.orientation, axes);
+    // The position may still be the one the pointer had in another window, so
+    // have it worked out now. False: this window cannot tell where it is.
+    if (isStroke && !(plane && viewer.mouseState.updateUnconditionally())) {
+      // Taken all the same, or the window would turn or pan.
+      e.preventDefault();
+      e.stopPropagation();
+      if (!plane) {
+        const why = strokeWindow ? "other_axes" : "not_a_slice";
+        window.parent.postMessage({ type: "stroke_not_started", why }, "*");
+      }
+      return;
+    }
+
     // Reject clicks outside the actual data volume (e.g. empty/black area around image)
     if (!isInDataBounds(viewer)) return;
 
@@ -769,7 +795,24 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
       }, "*");
     }
 
-    if (mode === "brush" || mode === "eraser") {
+    let takesMove: (ev: MouseEvent) => boolean = isOnDataPanel;
+    if (strokeWindow && plane) {
+      const normal = planeNormal(plane);
+      const voxelSize = inXyzOrder(physicalSizePerVoxel ?? [1, 1, 1], axes)!;
+      // onMove runs before the window under the pointer works out the new
+      // position, so the first moves after a visit to another window, or after
+      // the wheel, still find one of another slice.
+      takesMove = (ev) =>
+        ev.target === strokeWindow.element &&
+        onWindowPlane(
+          voxelPoint(viewer),
+          pointFromPosition(
+            strokeWindow.position.value,
+            viewer.coordinateSpace.value,
+          ),
+          normal,
+          voxelSize,
+        );
       currentStroke = {
         mode: "brush",
         color: drawingTool.strokeColor.value,
@@ -777,6 +820,7 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
         voxelSizes: physicalSizePerVoxel,
         timestamp: new Date().toISOString(),
         points: [],
+        plane,
       };
       ctx.beginPath();
       ctx.moveTo(cx, cy);
@@ -839,6 +883,7 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
           stroke: {
             mode: currentStroke.mode,
             points: currentStroke.points,
+            plane: currentStroke.plane,
             physicalSize: currentStroke.physicalSize,
             voxelSizes: currentStroke.voxelSizes,
             color: currentStroke.color,
@@ -873,9 +918,10 @@ export function setupDrawingToolMessageHandler(drawingTool: DrawingTool) {
       if (!isCapturing) return;
       if (!currentStroke && !currentPrompt) return;
 
-      // Skip recording/drawing when mouse is outside the data area,
+      // Skip recording/drawing when mouse is outside the data area (for a
+      // stroke, off the slice it is drawn on),
       // but keep listeners alive so neuroglancer's state isn't confused
-      if (!isOnDataPanel(ev) || !isInDataBounds(viewer)) {
+      if (!takesMove(ev) || !isInDataBounds(viewer)) {
         if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
         pendingXY = null;
         return;

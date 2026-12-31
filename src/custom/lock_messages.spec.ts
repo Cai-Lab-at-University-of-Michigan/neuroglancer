@@ -60,7 +60,7 @@ function slice(orientation: quat, width: number, height: number) {
   return {
     element,
     sliceView: {},
-    navigationState: { pose: { orientation: { orientation } } },
+    navigationState: { position, pose: { orientation: { orientation } } },
   };
 }
 function window3d() {
@@ -143,7 +143,7 @@ const viewer: any = {
       },
     },
   },
-  mouseState: { unsnappedPosition: null },
+  mouseState: { unsnappedPosition: null, updateUnconditionally: () => true },
   layerManager: {
     managedLayers: ["pos", "neg", "pos_line", "neg_line"].map((kind) =>
       promptLayer(`__seeds_${kind}`),
@@ -594,8 +594,11 @@ describe("a prompt outside the locked region", () => {
     lock();
     arm("point");
     send({ type: "drawing_mode_change", mode: "brush" });
+    moveTo(500, 500, 26);
     draw([500, 500, 26], [510, 500, 26]);
-    expect(sentOfType("drawing_stroke_complete")).toHaveLength(1);
+    const strokes = sentOfType("drawing_stroke_complete");
+    expect(strokes).toHaveLength(1);
+    expect(strokes[0].stroke.points).toHaveLength(2);
     expect(sentOfType("prompt_outside_lock")).toEqual([]);
   });
 });
